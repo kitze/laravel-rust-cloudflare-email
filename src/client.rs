@@ -30,17 +30,9 @@ struct CloudflareEnvelope {
     #[serde(default)]
     success: Option<bool>,
     #[serde(default)]
-    result: Option<CloudflareEnvelopeResult>,
+    result: Option<serde_json::Value>,
     #[serde(default)]
     errors: Vec<CloudflareApiErrorDetail>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CloudflareEnvelopeResult {
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    message_id: Option<String>,
 }
 
 /// Async HTTP client for Cloudflare Email Sending REST API
@@ -88,8 +80,12 @@ impl CloudflareEmailClient {
         message: &CloudflareEmailMessage,
     ) -> Result<CloudflareSendResult, CloudflareEmailError> {
         if !self.config.is_configured() {
-            tracing::info!(
-                subject = %message.subject,
+            let recipients = match &message.to {
+                CloudflareRecipients::Single(_) => 1,
+                CloudflareRecipients::Multiple(list) => list.len(),
+            };
+            tracing::warn!(
+                recipients,
                 "Cloudflare Email Sending not configured; skipping delivery"
             );
             return Ok(CloudflareSendResult::skipped());
@@ -118,6 +114,11 @@ impl CloudflareEmailClient {
         if message.to.has_control_chars() {
             return Err(CloudflareEmailError::InvalidRequest(
                 "Recipient addresses must not contain control characters.".into(),
+            ));
+        }
+        if message.subject.bytes().any(|b| b.is_ascii_control()) {
+            return Err(CloudflareEmailError::InvalidRequest(
+                "Subject must not contain control characters.".into(),
             ));
         }
 
@@ -214,34 +215,42 @@ fn resolve_sender(
 fn parse_response(response: Response) -> Result<CloudflareSendResult, CloudflareEmailError> {
     let status = response.status().as_u16();
     let body = response.text();
-    let parsed = serde_json::from_str::<CloudflareEnvelope>(&body).ok();
+    let parsed = serde_json::from_str::<CloudflareEnvelope>(&body);
 
     if (200..300).contains(&status) {
-        if let Some(env) = parsed {
-            if env.success == Some(false) {
-                let message = format_error_message(&env.errors, &body, status);
-                return Err(CloudflareEmailError::Api {
-                    status_code: status,
-                    message,
-                    errors: env.errors,
-                });
-            }
-            let message_id = env
-                .result
-                .and_then(|r| r.message_id.or(r.id))
-                .map(|id| id.trim().to_owned())
-                .filter(|id| !id.is_empty());
-            return Ok(CloudflareSendResult::sent(message_id));
+        let env = parsed.map_err(|_| CloudflareEmailError::Api {
+            status_code: status,
+            message: format!("Unexpected non-JSON response: {}", truncate_body(&body, status)),
+            errors: Vec::new(),
+        })?;
+        if env.success != Some(true) {
+            let message = format_error_message(&env.errors, &body, status);
+            return Err(CloudflareEmailError::Api {
+                status_code: status,
+                message,
+                errors: env.errors,
+            });
         }
-        return Ok(CloudflareSendResult::sent(None));
+        let message_id = env
+            .result
+            .as_ref()
+            .and_then(|value| value.as_object())
+            .and_then(|obj| {
+                obj.get("message_id")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| obj.get("id").and_then(serde_json::Value::as_str))
+            })
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty());
+        return Ok(CloudflareSendResult::sent(message_id));
     }
 
     let (errors, message) = match parsed {
-        Some(env) => {
+        Ok(env) => {
             let msg = format_error_message(&env.errors, &body, status);
             (env.errors, msg)
         }
-        None => (Vec::new(), truncate_body(&body, status)),
+        Err(_) => (Vec::new(), truncate_body(&body, status)),
     };
 
     Err(CloudflareEmailError::Api {

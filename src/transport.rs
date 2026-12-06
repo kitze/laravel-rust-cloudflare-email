@@ -35,6 +35,12 @@ impl Transport for CloudflareMailTransport {
             )
             .into());
         }
+        if email.reply_to().len() > 1 {
+            return Err(CloudflareEmailError::UnsupportedFeature(
+                "Cloudflare Email Sending transport supports at most one reply_to address.".into(),
+            )
+            .into());
+        }
 
         let to_list: Vec<String> = email.to().iter().map(|a| a.email().to_owned()).collect();
         if to_list.is_empty() {
@@ -74,7 +80,7 @@ impl Transport for CloudflareMailTransport {
             reply_to,
         };
 
-        let result = self.client.send(&msg).await?;
+        let result = self.client.send_strict(&msg).await?;
         Ok(match result.message_id {
             Some(id) => SentMessage::new(id),
             None => SentMessage::default(),

@@ -323,6 +323,107 @@ async fn unconfigured_client_skips_without_http_and_strict_fails(
         .expect_err("strict send should fail when unconfigured");
     assert!(matches!(strict_err, CloudflareEmailError::InvalidConfig(_)));
 
+    // Laravel mail transport MUST fail explicitly instead of silently reporting success.
+    let transport_err = mail::to("ada@acme.dev")
+        .send(SponsorMagicLinkMail {
+            with_cc: false,
+            with_text: true,
+            with_html: true,
+            reply_override: None,
+        })
+        .await
+        .expect_err("transport send must fail when unconfigured");
+    assert!(transport_err.to_string().contains("CLOUDFLARE_ACCOUNT_ID"));
+    assert!(http.recorded().is_empty());
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn rejects_subject_control_chars_multiple_reply_to_and_invalid_2xx_envelopes(
+    app: Application,
+) -> laravel::Result<()> {
+    let endpoint =
+        format!("https://api.cloudflare.com/client/v4/accounts/{TEST_ACCOUNT}/email/sending/send");
+    let _http = client::fake().with(
+        endpoint.as_str(),
+        client::sequence()
+            .push(client::response().status(200).json(json!({
+                "success": false,
+                "result": [],
+                "errors": [{ "code": 9001, "message": "Rejected with array result" }]
+            })))
+            .push(client::response().status(200).body("<html>Proxy OK</html>"))
+            .push(client::response().status(200).json(json!({}))),
+    );
+
+    let cf = app.resolve::<CloudflareEmailClient>().await;
+
+    // Control characters in subject are rejected before any HTTP call.
+    let crlf_err = cf
+        .send(&CloudflareEmailMessage::text(
+            "ada@acme.dev",
+            "Hello\r\nBcc: attacker@evil.test",
+            "Hi",
+        ))
+        .await
+        .expect_err("subject CRLF must be rejected");
+    assert!(matches!(crlf_err, CloudflareEmailError::InvalidRequest(_)));
+
+    // Multiple reply_to addresses on Laravel Message fail explicitly.
+    let multi_reply_err = mail::to("ada@acme.dev")
+        .send(
+            Message::new()
+                .subject("Multi reply-to")
+                .text("Body")
+                .reply_to("first@kitze.io")
+                .reply_to("second@kitze.io"),
+        )
+        .await
+        .expect_err("multiple reply_to must fail explicitly");
+    assert!(multi_reply_err.to_string().contains("reply_to"));
+
+    let msg = CloudflareEmailMessage::new("ada@acme.dev", "Test", "<p>Hi</p>", "Hi");
+
+    // 200 with `success: false` and array `result: []` surfaces the API error (never Sent).
+    let err_array_result = cf.send(&msg).await.expect_err("array result failure");
+    match err_array_result {
+        CloudflareEmailError::Api {
+            status_code,
+            message,
+            errors,
+        } => {
+            assert_eq!(status_code, 200);
+            assert!(message.contains("Rejected with array result"));
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].code, Some(9001));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // 200 with non-JSON body fails instead of reporting Sent.
+    let err_non_json = cf.send(&msg).await.expect_err("non-json 200 must fail");
+    assert!(matches!(
+        err_non_json,
+        CloudflareEmailError::Api {
+            status_code: 200,
+            ..
+        }
+    ));
+
+    // 200 with `{}` lacking `success: true` fails instead of reporting Sent.
+    let err_missing_success = cf
+        .send(&msg)
+        .await
+        .expect_err("missing success=true must fail");
+    assert!(matches!(
+        err_missing_success,
+        CloudflareEmailError::Api {
+            status_code: 200,
+            ..
+        }
+    ));
+
     Ok(())
 }
 
