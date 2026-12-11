@@ -201,7 +201,7 @@ Cloudflare Email Sending REST API transport and client for Laravel for Rust\.
 
 # laravel-rust-cloudflare-email
 
-Cloudflare Email Sending REST API transport and transactional client for **Laravel for Rust** (`laravel-rust >= 0.2.0`).
+Cloudflare Email Sending REST API transport and transactional client for **Laravel for Rust** (`laravel-rust >= 0.3.0`).
 
 ## Features
 
