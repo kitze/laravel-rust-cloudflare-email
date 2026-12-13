@@ -131,18 +131,24 @@ impl CloudflareEmailClient {
         }
 
         let from = resolve_sender(message.from.as_ref(), &self.config)?;
-        let reply_to = message
+        let explicit_reply_to = message
             .reply_to
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.config.default_reply_to());
+            .filter(|s| !s.is_empty());
+        let reply_to = explicit_reply_to.or_else(|| self.config.default_reply_to());
         if let Some(reply) = reply_to
             && reply.bytes().any(|b| b.is_ascii_control())
         {
-            return Err(CloudflareEmailError::InvalidRequest(
-                "Reply-To address must not contain control characters.".into(),
-            ));
+            return Err(if explicit_reply_to.is_some() {
+                CloudflareEmailError::InvalidRequest(
+                    "Reply-To address must not contain control characters.".into(),
+                )
+            } else {
+                CloudflareEmailError::InvalidConfig(
+                    "Configured Reply-To address must not contain control characters.".into(),
+                )
+            });
         }
 
         let endpoint = self
@@ -180,48 +186,93 @@ fn resolve_sender(
     override_sender: Option<&CloudflareEmailSender>,
     config: &CloudflareEmailConfig,
 ) -> Result<CloudflareEmailSender, CloudflareEmailError> {
-    let mut sender = match override_sender {
-        Some(s) => s.clone(),
-        None => config.default_sender().ok_or_else(|| {
-            CloudflareEmailError::InvalidConfig(
-                "Sender address is not configured (set MAIL_FROM_ADDRESS / SPONSOR_EMAIL_FROM or pass message.from)."
-                    .into(),
-            )
-        })?,
+    let (from_message, mut sender) = match override_sender {
+        Some(s) => (true, s.clone()),
+        None => (
+            false,
+            config.default_sender().ok_or_else(|| {
+                CloudflareEmailError::InvalidConfig(
+                    "Sender address is not configured (set MAIL_FROM_ADDRESS / SPONSOR_EMAIL_FROM or pass message.from)."
+                        .into(),
+                )
+            })?,
+        ),
     };
     sender.address = sender.address.trim().to_owned();
     if sender.address.is_empty() || sender.address.bytes().any(|b| b.is_ascii_control()) {
-        return Err(CloudflareEmailError::InvalidRequest(
-            "Sender address must be non-empty and free of control characters.".into(),
-        ));
+        return Err(if from_message {
+            CloudflareEmailError::InvalidRequest(
+                "Sender address must be non-empty and free of control characters.".into(),
+            )
+        } else {
+            CloudflareEmailError::InvalidConfig(
+                "Configured sender address must be non-empty and free of control characters."
+                    .into(),
+            )
+        });
     }
-    sender.name = sender
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .or_else(|| config.default_from_name())
-        .map(str::to_owned);
-    if let Some(name) = &sender.name
+
+    let explicit_name = if from_message {
+        sender
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let (name_from_message, resolved_name) = match explicit_name {
+        Some(name) => (true, Some(name)),
+        None => (false, config.default_from_name().map(str::to_owned)),
+    };
+    if let Some(name) = &resolved_name
         && name.bytes().any(|b| b.is_ascii_control())
     {
-        return Err(CloudflareEmailError::InvalidRequest(
-            "Sender display name must not contain control characters.".into(),
-        ));
+        return Err(if name_from_message {
+            CloudflareEmailError::InvalidRequest(
+                "Sender display name must not contain control characters.".into(),
+            )
+        } else {
+            CloudflareEmailError::InvalidConfig(
+                "Configured sender display name must not contain control characters.".into(),
+            )
+        });
     }
+    sender.name = resolved_name;
     Ok(sender)
+}
+
+enum EnvelopeParseError {
+    InvalidJson,
+    InvalidSchema,
+}
+
+fn parse_envelope(body: &str) -> Result<CloudflareEnvelope, EnvelopeParseError> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|_| EnvelopeParseError::InvalidJson)?;
+    if !value.is_object() {
+        return Err(EnvelopeParseError::InvalidSchema);
+    }
+    serde_json::from_value::<CloudflareEnvelope>(value).map_err(|_| EnvelopeParseError::InvalidSchema)
 }
 
 fn parse_response(response: Response) -> Result<CloudflareSendResult, CloudflareEmailError> {
     let status = response.status().as_u16();
     let body = response.text();
-    let parsed = serde_json::from_str::<CloudflareEnvelope>(&body);
+    let parsed = parse_envelope(&body);
 
     if (200..300).contains(&status) {
-        let env = parsed.map_err(|_| CloudflareEmailError::Api {
-            status_code: status,
-            message: format!("Unexpected non-JSON response: {}", truncate_body(&body, status)),
-            errors: Vec::new(),
+        let env = parsed.map_err(|err| {
+            let reason = match err {
+                EnvelopeParseError::InvalidJson => "Invalid JSON response",
+                EnvelopeParseError::InvalidSchema => "Unexpected API response schema",
+            };
+            CloudflareEmailError::Api {
+                status_code: status,
+                message: format!("{reason}: {}", truncate_body(&body, status)),
+                errors: Vec::new(),
+            }
         })?;
         if env.success != Some(true) {
             let message = format_error_message(&env.errors, &body, status);
@@ -234,14 +285,16 @@ fn parse_response(response: Response) -> Result<CloudflareSendResult, Cloudflare
         let message_id = env
             .result
             .as_ref()
-            .and_then(|value| value.as_object())
+            .and_then(serde_json::Value::as_object)
             .and_then(|obj| {
-                obj.get("message_id")
-                    .and_then(serde_json::Value::as_str)
-                    .or_else(|| obj.get("id").and_then(serde_json::Value::as_str))
+                ["message_id", "id"].into_iter().find_map(|key| {
+                    obj.get(key)
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                })
             })
-            .map(|id| id.trim().to_owned())
-            .filter(|id| !id.is_empty());
+            .map(str::to_owned);
         return Ok(CloudflareSendResult::sent(message_id));
     }
 

@@ -473,3 +473,254 @@ async fn handles_non_json_error_and_200_success_false(app: Application) -> larav
 
     Ok(())
 }
+
+fn create_sponsor_only() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(CloudflareEmailServiceProvider);
+        })
+        .with_envs([
+            ("APP_NAME", "Kitze"),
+            ("MAIL_MAILER", "cloudflare"),
+            ("SPONSOR_EMAIL_FROM", "sponsors@kitze.io"),
+            ("SPONSOR_EMAIL_FROM_NAME", "Kitze Sponsors"),
+            ("CLOUDFLARE_ACCOUNT_ID", TEST_ACCOUNT),
+            ("CLOUDFLARE_EMAIL_API_TOKEN", "cf_test_token_123"),
+        ])
+        .create()
+}
+
+#[laravel::test(app = create_sponsor_only)]
+async fn laravel_transport_honors_sponsor_fallback_and_preserves_explicit_message_sender(
+    _app: Application,
+) -> laravel::Result<()> {
+    let endpoint =
+        format!("https://api.cloudflare.com/client/v4/accounts/{TEST_ACCOUNT}/email/sending/send");
+    let http = client::fake().with(
+        endpoint.as_str(),
+        client::response()
+            .status(200)
+            .json(json!({ "success": true, "result": { "id": "cf_sponsor_1" } })),
+    );
+
+    // 1. Mailable with no explicit sender inherits SPONSOR_EMAIL_FROM / SPONSOR_EMAIL_FROM_NAME.
+    let sent = mail::to("ada@acme.dev")
+        .send(
+            Message::new()
+                .subject("Sponsor update")
+                .text("Thanks for sponsoring!"),
+        )
+        .await?;
+    assert_eq!(sent.id(), Some("cf_sponsor_1"));
+
+    let first: Value = serde_json::from_slice(http.recorded()[0].0.body()).expect("json body");
+    assert_eq!(
+        first["from"],
+        json!({ "address": "sponsors@kitze.io", "name": "Kitze Sponsors" })
+    );
+
+    // 2. Explicit message sender overrides the sponsor fallback.
+    mail::to("ada@acme.dev")
+        .send(
+            Message::new()
+                .from(("alerts@kitze.io", "Alerts"))
+                .subject("Override sender")
+                .text("Explicit sender wins"),
+        )
+        .await?;
+
+    let second: Value = serde_json::from_slice(http.recorded()[1].0.body()).expect("json body");
+    assert_eq!(
+        second["from"],
+        json!({ "address": "alerts@kitze.io", "name": "Alerts" })
+    );
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn rejects_json_array_envelope_distinguishes_schema_vs_json_and_falls_back_blank_message_id(
+    app: Application,
+) -> laravel::Result<()> {
+    let endpoint =
+        format!("https://api.cloudflare.com/client/v4/accounts/{TEST_ACCOUNT}/email/sending/send");
+    let _http = client::fake().with(
+        endpoint.as_str(),
+        client::sequence()
+            .push(client::response().status(200).body("[true, null, []]"))
+            .push(
+                client::response()
+                    .status(200)
+                    .body(r#"{"success":true,"errors":null}"#),
+            )
+            .push(client::response().status(200).body("<html>Bad proxy</html>"))
+            .push(client::response().status(200).json(json!({
+                "success": true,
+                "result": { "message_id": "   ", "id": "cf_fallback_id" }
+            })))
+            .push(client::response().status(200).json(json!({
+                "success": true,
+                "result": { "id": "cf_only_id" }
+            })))
+            .push(client::response().status(200).json(json!({
+                "success": true,
+                "result": { "message_id": "cf_primary_id", "id": "cf_secondary_id" }
+            }))),
+    );
+
+    let cf = app.resolve::<CloudflareEmailClient>().await;
+    let msg = CloudflareEmailMessage::new("ada@acme.dev", "Test", "<p>Hi</p>", "Hi");
+
+    // 1. Positional JSON array `[true, null, []]` must fail as schema error (never Sent!).
+    let arr_err = cf.send(&msg).await.expect_err("array envelope must fail");
+    match arr_err {
+        CloudflareEmailError::Api {
+            status_code: 200,
+            message,
+            ..
+        } => assert!(
+            message.starts_with("Unexpected API response schema:"),
+            "unexpected message: {message}"
+        ),
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // 2. Valid JSON with incompatible field type (`errors: null`) reports schema error, not non-JSON.
+    let schema_err = cf.send(&msg).await.expect_err("incompatible schema must fail");
+    match schema_err {
+        CloudflareEmailError::Api {
+            status_code: 200,
+            message,
+            ..
+        } => assert!(
+            message.starts_with("Unexpected API response schema:"),
+            "unexpected message: {message}"
+        ),
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // 3. Invalid JSON syntax reports Invalid JSON response.
+    let syntax_err = cf.send(&msg).await.expect_err("non-json must fail");
+    match syntax_err {
+        CloudflareEmailError::Api {
+            status_code: 200,
+            message,
+            ..
+        } => assert!(
+            message.starts_with("Invalid JSON response:"),
+            "unexpected message: {message}"
+        ),
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // 4. Blank `message_id` falls back cleanly to valid `id`.
+    let blank_primary = cf.send(&msg).await?;
+    assert_eq!(blank_primary.status, CloudflareSendStatus::Sent);
+    assert_eq!(blank_primary.message_id.as_deref(), Some("cf_fallback_id"));
+
+    // 5. Missing `message_id` uses `id`.
+    let missing_primary = cf.send(&msg).await?;
+    assert_eq!(missing_primary.message_id.as_deref(), Some("cf_only_id"));
+
+    // 6. Valid `message_id` retains precedence over `id`.
+    let both_valid = cf.send(&msg).await?;
+    assert_eq!(both_valid.message_id.as_deref(), Some("cf_primary_id"));
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn distinguishes_invalid_config_defaults_from_invalid_explicit_request_fields(
+    _app: Application,
+) -> laravel::Result<()> {
+    let http = client::fake();
+
+    // Invalid configured default sender address -> InvalidConfig (500).
+    let mut bad_from_cfg = CloudflareEmailConfig::new(TEST_ACCOUNT, "cf_tok");
+    bad_from_cfg.from_address = "bad\r\n@kitze.io".into();
+    let msg_default = CloudflareEmailMessage::text("ada@acme.dev", "Hi", "Body");
+    let err = CloudflareEmailClient::new(bad_from_cfg)
+        .send(&msg_default)
+        .await
+        .expect_err("invalid configured sender must fail");
+    assert!(matches!(err, CloudflareEmailError::InvalidConfig(_)));
+
+    // Invalid configured default sender name -> InvalidConfig (500).
+    let mut bad_name_cfg = CloudflareEmailConfig::new(TEST_ACCOUNT, "cf_tok");
+    bad_name_cfg.from_address = "hi@kitze.io".into();
+    bad_name_cfg.from_name = "Bad\nName".into();
+    let err = CloudflareEmailClient::new(bad_name_cfg)
+        .send(&msg_default)
+        .await
+        .expect_err("invalid configured sender name must fail");
+    assert!(matches!(err, CloudflareEmailError::InvalidConfig(_)));
+
+    // Invalid configured default reply_to -> InvalidConfig (500).
+    let mut bad_reply_cfg = CloudflareEmailConfig::new(TEST_ACCOUNT, "cf_tok");
+    bad_reply_cfg.from_address = "hi@kitze.io".into();
+    bad_reply_cfg.reply_to = "reply\r\n@kitze.io".into();
+    let err = CloudflareEmailClient::new(bad_reply_cfg)
+        .send(&msg_default)
+        .await
+        .expect_err("invalid configured reply_to must fail");
+    assert!(matches!(err, CloudflareEmailError::InvalidConfig(_)));
+
+    // Valid config + invalid explicit message sender address/name/reply_to -> InvalidRequest (422).
+    let mut good_cfg = CloudflareEmailConfig::new(TEST_ACCOUNT, "cf_tok");
+    good_cfg.from_address = "hi@kitze.io".into();
+    good_cfg.from_name = "Kitze".into();
+    let client = CloudflareEmailClient::new(good_cfg);
+
+    let bad_req_from = CloudflareEmailMessage::text("ada@acme.dev", "Hi", "Body")
+        .with_from(CloudflareEmailSender::new("bad\r\n@acme.dev"));
+    assert!(matches!(
+        client.send(&bad_req_from).await.unwrap_err(),
+        CloudflareEmailError::InvalidRequest(_)
+    ));
+
+    let bad_req_name = CloudflareEmailMessage::text("ada@acme.dev", "Hi", "Body")
+        .with_from(CloudflareEmailSender::named("ok@acme.dev", "Evil\r\nName"));
+    assert!(matches!(
+        client.send(&bad_req_name).await.unwrap_err(),
+        CloudflareEmailError::InvalidRequest(_)
+    ));
+
+    let bad_req_reply = CloudflareEmailMessage::text("ada@acme.dev", "Hi", "Body")
+        .with_reply_to("bad\nreply@acme.dev");
+    assert!(matches!(
+        client.send(&bad_req_reply).await.unwrap_err(),
+        CloudflareEmailError::InvalidRequest(_)
+    ));
+
+    assert!(http.recorded().is_empty(), "validation failures must make zero HTTP requests");
+    Ok(())
+}
+
+#[test]
+fn sender_parser_decodes_rfc5322_quoted_display_names_without_corruption() {
+    assert_eq!(
+        CloudflareEmailSender::parse(r#""Ada \"Ace\" Smith" <ada@example.com>"#),
+        CloudflareEmailSender::named("ada@example.com", r#"Ada "Ace" Smith"#)
+    );
+    assert_eq!(
+        CloudflareEmailSender::parse(r#""Name \"" <ada@example.com>"#),
+        CloudflareEmailSender::named("ada@example.com", r#"Name ""#)
+    );
+    assert_eq!(
+        CloudflareEmailSender::parse(r#""Path \\ Ops" <ops@example.com>"#),
+        CloudflareEmailSender::named("ops@example.com", r#"Path \ Ops"#)
+    );
+    assert_eq!(
+        CloudflareEmailSender::parse(r#""Smith, Ada" <ada@example.com>"#),
+        CloudflareEmailSender::named("ada@example.com", "Smith, Ada")
+    );
+    assert_eq!(
+        CloudflareEmailSender::parse("Kitze <hi@kitze.io>"),
+        CloudflareEmailSender::named("hi@kitze.io", "Kitze")
+    );
+    assert_eq!(
+        CloudflareEmailSender::parse("hi@kitze.io"),
+        CloudflareEmailSender::new("hi@kitze.io")
+    );
+}

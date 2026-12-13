@@ -49,7 +49,7 @@ impl CloudflareEmailSender {
     }
 
     /// Parses either a bare email (`"hi@kitze.io"`) or an RFC 5322 display-name string
-    /// (`"Kitze <hi@kitze.io>"` / `"\"Kitze\" <hi@kitze.io>"`).
+    /// (`"Kitze <hi@kitze.io>"` / `"\"Ada \\\"Ace\\\" Smith\" <ada@example.com>"`).
     #[must_use]
     pub fn parse(raw: &str) -> Self {
         let trimmed = raw.trim();
@@ -59,10 +59,9 @@ impl CloudflareEmailSender {
         {
             let email = trimmed[lt + 1..gt].trim();
             if !email.is_empty() && !email.contains(['<', '>']) {
-                let raw_name = trimmed[..lt].trim().trim_matches('"').trim();
                 return Self {
                     address: email.to_owned(),
-                    name: (!raw_name.is_empty()).then(|| raw_name.to_owned()),
+                    name: decode_display_name(&trimmed[..lt]),
                 };
             }
         }
@@ -70,6 +69,33 @@ impl CloudflareEmailSender {
             address: trimmed.to_owned(),
             name: None,
         }
+    }
+}
+
+fn decode_display_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut decoded = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(escaped) = chars.next() {
+                    decoded.push(escaped);
+                } else {
+                    decoded.push('\\');
+                }
+            } else {
+                decoded.push(ch);
+            }
+        }
+        let cleaned = decoded.trim();
+        (!cleaned.is_empty()).then(|| cleaned.to_owned())
+    } else {
+        Some(trimmed.to_owned())
     }
 }
 
